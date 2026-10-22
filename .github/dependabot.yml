@@ -1,0 +1,11 @@
+---
+# This project has no package-manager dependencies (single-file Swift app),
+# so Dependabot only watches GitHub Actions used in workflows.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7

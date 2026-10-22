@@ -1,3 +1,19 @@
+# Build output
 DevinUsageBar.app/Contents/MacOS/
+.build/
+*.o
+*.swiftmodule
+*.swiftdoc
+
+# macOS
 .DS_Store
+
+# Logs
 *.log
+
+# Secrets — never commit credentials
+credentials.toml
+.env
+.env.*
+*.pem
+*.key
