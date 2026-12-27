@@ -1,6 +1,6 @@
 # ClaudeUsageBar
 
-<!-- version: 2.0.0 -->
+<!-- version: 2.0.1 -->
 
 [English README](README.md)
 
@@ -10,7 +10,7 @@
 
 Claude と ChatGPT/Codex のクォータ使用量を macOS メニューバーに表示する小さなアプリ。
 
-`⚡ Cl5h:91% Cl1w:99% Cx5h:80% Cx1w:90%` のように、Claude と ChatGPT/Codex の短時間 / 週次クォータ残り%を表示します（Claude は 5 分、ChatGPT/Codex は 60 秒ごとに更新）。
+`⚡ Cl 91/99 Cx 80/90` （残り%、5h/1w の順）のように、Claude と ChatGPT/Codex の短時間 / 週次クォータ残り%を表示します（Claude は 5 分、ChatGPT/Codex は 60 秒ごとに更新）。
 メニューを開くと、リセット時刻・プラン名・Reset creditsなどを表示します。
 
 ## データ取得の仕組み
