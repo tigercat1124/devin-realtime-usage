@@ -1,6 +1,6 @@
 ---
 id: TASK-3
-title: Devin から Claude usage へ切り替え
+title: Claude usage へ切り替え
 status: Done
 assignee: []
 created_date: '2026-12-27 13:25'
@@ -14,7 +14,7 @@ ordinal: 3000
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 アプリと Pi 拡張が Claude の残量を表示
-- [x] #2 Devin 表記を削除
+- [x] #2 旧ツールの表記を削除
 <!-- AC:END -->
 
 ## Implementation Notes
