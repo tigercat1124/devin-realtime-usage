@@ -1,6 +1,6 @@
 # ClaudeUsageBar
 
-<!-- version: 2.0.0 -->
+<!-- version: 2.0.1 -->
 
 [日本語版 README はこちら / Japanese README](README.ja.md)
 
@@ -10,7 +10,7 @@
 
 A small macOS menu bar app that shows your Claude and ChatGPT/Codex quota usage.
 
-It displays the remaining quota percentages (e.g. `⚡ Cl5h:91% Cl1w:99% Cx5h:80% Cx1w:90%`)
+It displays the remaining quota percentages as 5h/1w (e.g. `⚡ Cl 91/99 Cx 80/90`)
 refreshing Claude every 5 minutes and ChatGPT/Codex every 60 seconds. Opening the menu shows details such as reset
 times, plan name and reset credits.
 

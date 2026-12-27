@@ -1,4 +1,4 @@
-// version: 2.0.0
+// version: 2.0.1
 // ClaudeUsageBar — shows Claude and ChatGPT/Codex quota usage in the macOS menu bar.
 // Data source: the official `claude` CLI (`get_usage`) and `codex app-server`.
 // Auth stays inside those clients; this app never reads tokens.
@@ -267,7 +267,7 @@ final class CodexUsageService {
                 "clientInfo": [
                     "name": "claude_usage_bar",
                     "title": "ClaudeUsageBar",
-                    "version": "2.0.0",
+                    "version": "2.0.1",
                 ],
                 "capabilities": ["experimentalApi": false],
             ],
@@ -470,14 +470,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateTitle() {
         guard let button = statusItem.button else { return }
         var parts: [String] = []
-        for (name, window) in claudeInfo?.windows ?? [] where !name.contains(" ") {
-            parts.append("Cl\(name):\(window.remainingPercent)%")
+        // Remaining % as "5h/1w"; labels and per-model windows are in the menu.
+        func compact(_ prefix: String, _ windows: [UsageWindow]) {
+            if windows.isEmpty { return }
+            parts.append("\(prefix) " + windows.map { "\($0.remainingPercent)" }.joined(separator: "/"))
         }
-        if let chat = chatInfo {
-            for window in [chat.primary, chat.secondary].compactMap({ $0 }) {
-                parts.append("Cx\(window.label):\(window.remainingPercent)%")
-            }
-        }
+        compact("Cl", (claudeInfo?.windows ?? []).filter { !$0.name.contains(" ") }.map(\.window))
+        compact("Cx", [chatInfo?.primary, chatInfo?.secondary].compactMap { $0 })
         if parts.isEmpty {
             button.title = claudeError == nil && chatError == nil ? " --" : " !"
         } else {
