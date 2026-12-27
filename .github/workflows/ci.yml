@@ -1,4 +1,5 @@
 ---
+# version: 2.0.0
 name: CI
 
 on:
@@ -23,5 +24,5 @@ jobs:
 
       - name: Verify app bundle
         run: |
-          test -x DevinUsageBar.app/Contents/MacOS/DevinUsageBar
-          echo "Binary built OK"
+          test -x ClaudeUsageBar.app/Contents/MacOS/ClaudeUsageBar
+          ClaudeUsageBar.app/Contents/MacOS/ClaudeUsageBar --self-check

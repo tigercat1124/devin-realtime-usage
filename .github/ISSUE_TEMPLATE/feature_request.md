@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an idea for DevinUsageBar
+about: Suggest an idea for ClaudeUsageBar
 title: "[Feature] "
 labels: enhancement
 assignees: ""

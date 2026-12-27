@@ -1,6 +1,23 @@
 # Release Notes
 
-<!-- version: 1.1.0 -->
+<!-- version: 2.0.0 -->
+
+## v2.0.0 - 2026-12-27
+
+### 変更点
+
+- 表示対象を Claude に切り替え（公式 `claude` CLI の `get_usage` を利用、5 分ごと更新）
+- アプリ名を ClaudeUsageBar に変更（Bundle ID `com.local.ClaudeUsageBar`）
+- メニューバー表記を Claude `Cl…` / ChatGPT `Cx…` に変更
+- `--self-check` を追加し CI で実行
+
+### やったこと・背景
+
+- 利用ツールを Claude へ移行したため
+
+### 対象ファイル
+
+- `main.swift`, `ClaudeUsageBar.app/Contents/Info.plist`, `build.sh`, CI, 各ドキュメント
 
 ## v1.1.0 - 2026-12-20
 
@@ -9,17 +26,17 @@
 - ChatGPT/Codex の quota 残量をメニューバーと詳細メニューに追加
 - 公式 `codex app-server` の `account/rateLimits/read` を利用し、OAuth token 管理を公式クライアントへ委譲
 - ChatGPT Usage ページを開くメニュー項目を追加
-- Codex 側の異常終了・ハングが Devin 更新を止めないよう取得処理を分離
+- Codex 側の異常終了・ハングが他の更新を止めないよう取得処理を分離
 - アプリバージョンを 1.1.0 へ更新
 
 ### やったこと・背景
 
-- Devin だけでなく ChatGPT/Codex の利用枠も同じメニューバーで確認できるようにした
+- ChatGPT/Codex の利用枠も同じメニューバーで確認できるようにした
 - 認証情報を直接扱わず、Codex CLI / ChatGPT app の既存ログインを再利用する方式にした
 
 ### 対象ファイル
 
 - `main.swift`
-- `DevinUsageBar.app/Contents/Info.plist`
+- `ClaudeUsageBar.app/Contents/Info.plist`
 - `README.md`
 - `README.ja.md`

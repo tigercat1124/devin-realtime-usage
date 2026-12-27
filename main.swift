@@ -1,36 +1,29 @@
-// version: 1.1.0
-// DevinUsageBar — shows Devin CLI and ChatGPT/Codex quota usage in the macOS menu bar.
-// Data source: SeatManagementService/GetUserStatus (same RPC `devin auth status` uses).
-// Auth: windsurf_api_key from ~/.local/share/devin/credentials.toml
+// version: 2.0.0
+// ClaudeUsageBar — shows Claude and ChatGPT/Codex quota usage in the macOS menu bar.
+// Data source: the official `claude` CLI (`get_usage`) and `codex app-server`.
+// Auth stays inside those clients; this app never reads tokens.
 
 import AppKit
 import Darwin
 
-let CREDENTIALS_PATH = NSHomeDirectory() + "/.local/share/devin/credentials.toml"
-let STATUS_URL = "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus"
-let USAGE_PAGE_URL = URL(string: "https://app.devin.ai/settings/usage")!
+let CLAUDE_USAGE_PAGE_URL = URL(string: "https://claude.ai/settings/usage")!
 let CHATGPT_USAGE_PAGE_URL = URL(string: "https://chatgpt.com/settings/usage")!
 let REFRESH_SECONDS: TimeInterval = 60
+// get_usage starts the whole CLI and scans local transcripts, so poll it less often.
+let CLAUDE_REFRESH_SECONDS: TimeInterval = 300
 
-// MARK: - Credentials
+struct ClaudeUsageInfo {
+    var windows: [(name: String, window: UsageWindow)]
+    var planType: String?
+    var fetchedAt: Date
+}
 
-enum FetchResult {
-    case ok(UsageInfo)
-    case noCredentials
+enum ClaudeFetchResult {
+    case ok(ClaudeUsageInfo)
     case error(String)
 }
 
-struct UsageInfo {
-    var planName: String = ""
-    var dailyRemaining: Int?
-    var weeklyRemaining: Int?
-    var dailyReset: Date?
-    var weeklyReset: Date?
-    var planEnd: Date?
-    var overageMicros: String?
-}
-
-struct ChatGptUsageWindow {
+struct UsageWindow {
     var usedPercent: Int
     var durationMinutes: Int?
     var resetsAt: TimeInterval?
@@ -51,8 +44,8 @@ struct ChatGptUsageWindow {
 }
 
 struct ChatGptUsageInfo {
-    var primary: ChatGptUsageWindow?
-    var secondary: ChatGptUsageWindow?
+    var primary: UsageWindow?
+    var secondary: UsageWindow?
     var resetCredits: Int?
     var planType: String?
     var fetchedAt: Date
@@ -65,7 +58,6 @@ enum ChatGptFetchResult {
 
 enum ChatGptMonitorError: LocalizedError {
     case codexNotFound
-    case appServerExited(String)
     case invalidResponse(String)
     case rpc(String)
     case noRateLimits
@@ -74,8 +66,6 @@ enum ChatGptMonitorError: LocalizedError {
         switch self {
         case .codexNotFound:
             return "Codex CLI / ChatGPT app が見つかりません"
-        case let .appServerExited(details):
-            return details.isEmpty ? "Codex app-server が応答前に終了しました" : "Codex app-server 終了: \(details)"
         case let .invalidResponse(details):
             return "Codex 応答を解析できません: \(details)"
         case let .rpc(details):
@@ -138,57 +128,158 @@ final class JSONLineReader {
     }
 }
 
+// MARK: - Child processes
+
+/// Runs a CLI that speaks JSON lines on stdio, killing it after 20 seconds.
+func withJSONProcess<T>(
+    _ path: String,
+    _ arguments: [String],
+    environment: [String: String]? = nil,
+    body: (FileHandle, JSONLineReader) throws -> T
+) throws -> T {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.currentDirectoryURL = FileManager.default.temporaryDirectory
+    if let environment { process.environment = environment }
+
+    let stdin = Pipe()
+    let stdout = Pipe()
+    process.standardInput = stdin
+    process.standardOutput = stdout
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+
+    let softTimeout = DispatchWorkItem {
+        if process.isRunning { process.terminate() }
+    }
+    let hardTimeout = DispatchWorkItem {
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: softTimeout)
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 21, execute: hardTimeout)
+    defer {
+        softTimeout.cancel()
+        hardTimeout.cancel()
+        try? stdin.fileHandleForWriting.close()
+        stopProcess(process)
+    }
+
+    return try body(stdin.fileHandleForWriting, JSONLineReader(handle: stdout.fileHandleForReading))
+}
+
+func stopProcess(_ process: Process) {
+    if process.isRunning { process.terminate() }
+    let deadline = Date().addingTimeInterval(1)
+    while process.isRunning && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.025)
+    }
+    if process.isRunning {
+        kill(process.processIdentifier, SIGKILL)
+    }
+    process.waitUntilExit()
+}
+
+func send(_ object: [String: Any], to handle: FileHandle) throws {
+    var line = try JSONSerialization.data(withJSONObject: object)
+    line.append(0x0A)
+    let fd = handle.fileDescriptor
+    if fcntl(fd, F_SETNOSIGPIPE, 1) == -1 {
+        throw ChatGptMonitorError.invalidResponse("fcntl F_SETNOSIGPIPE failed")
+    }
+    try line.withUnsafeBytes { rawBuffer in
+        guard let base = rawBuffer.baseAddress else { return }
+        var offset = 0
+        while offset < rawBuffer.count {
+            let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                throw ChatGptMonitorError.invalidResponse("write failed: \(String(cString: strerror(errno)))")
+            }
+        }
+    }
+}
+
+func resolveExecutable(_ name: String, _ known: [String]) -> String? {
+    let fm = FileManager.default
+    for path in known where fm.isExecutableFile(atPath: path) { return path }
+
+    let shell = Process()
+    shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    shell.arguments = ["-ilc", "command -v \(name) 2>/dev/null || true"]
+    let output = Pipe()
+    shell.standardOutput = output
+    shell.standardError = FileHandle.nullDevice
+    do {
+        try shell.run()
+    } catch {
+        return nil
+    }
+    let shellTimeout = DispatchWorkItem {
+        if shell.isRunning { shell.terminate() }
+    }
+    let shellHardTimeout = DispatchWorkItem {
+        if shell.isRunning { kill(shell.processIdentifier, SIGKILL) }
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: shellTimeout)
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6, execute: shellHardTimeout)
+    shell.waitUntilExit()
+    shellTimeout.cancel()
+    shellHardTimeout.cancel()
+
+    let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    for raw in text.split(separator: "\n").reversed() {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("/"), fm.isExecutableFile(atPath: candidate) { return candidate }
+    }
+    return nil
+}
+
 final class CodexUsageService {
     func fetch() throws -> ChatGptUsageInfo {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: try resolveCodexPath())
-        process.arguments = ["app-server", "--listen", "stdio://"]
-
-        let stdin = Pipe()
-        let stdout = Pipe()
-        process.standardInput = stdin
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-
-        let softTimeout = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
+        let known = [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            NSHomeDirectory() + "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            NSHomeDirectory() + "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex",
+            "/Applications/Codex.app/Contents/Resources/codex",
+            NSHomeDirectory() + "/.codex/packages/standalone/current/codex",
+            NSHomeDirectory() + "/.codex/packages/standalone/current/bin/codex",
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            NSHomeDirectory() + "/.local/bin/codex",
+        ]
+        guard let codex = resolveExecutable("codex", known) else { throw ChatGptMonitorError.codexNotFound }
+        return try withJSONProcess(codex, ["app-server", "--listen", "stdio://"]) { stdin, reader in
+            try read(stdin, reader)
         }
-        let hardTimeout = DispatchWorkItem {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: softTimeout)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 21, execute: hardTimeout)
-        defer {
-            softTimeout.cancel()
-            hardTimeout.cancel()
-            try? stdin.fileHandleForWriting.close()
-            stopProcess(process)
-        }
+    }
 
-        let reader = JSONLineReader(handle: stdout.fileHandleForReading)
+    private func read(_ stdin: FileHandle, _ reader: JSONLineReader) throws -> ChatGptUsageInfo {
         try send([
             "id": 1,
             "method": "initialize",
             "params": [
                 "clientInfo": [
-                    "name": "devin_usage_bar",
-                    "title": "DevinUsageBar",
-                    "version": "1.1.0",
+                    "name": "claude_usage_bar",
+                    "title": "ClaudeUsageBar",
+                    "version": "2.0.0",
                 ],
                 "capabilities": ["experimentalApi": false],
             ],
-        ], to: stdin.fileHandleForWriting)
+        ], to: stdin)
         _ = try reader.response(id: 1)
 
-        try send(["method": "initialized"], to: stdin.fileHandleForWriting)
-        try send(["id": 2, "method": "account/rateLimits/read"], to: stdin.fileHandleForWriting)
+        try send(["method": "initialized"], to: stdin)
+        try send(["id": 2, "method": "account/rateLimits/read"], to: stdin)
         let response = try reader.response(id: 2)
 
         guard let result = response["result"] as? [String: Any] else {
-            throw process.isRunning
-                ? ChatGptMonitorError.invalidResponse("missing result")
-                : ChatGptMonitorError.appServerExited("")
+            throw ChatGptMonitorError.invalidResponse("missing result")
         }
 
         var bucket = result["rateLimits"] as? [String: Any]
@@ -219,97 +310,14 @@ final class CodexUsageService {
         )
     }
 
-    private func stopProcess(_ process: Process) {
-        if process.isRunning { process.terminate() }
-        let deadline = Date().addingTimeInterval(1)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.025)
-        }
-        if process.isRunning {
-            kill(process.processIdentifier, SIGKILL)
-        }
-        process.waitUntilExit()
-    }
-
-    private func parseWindow(_ value: Any?) -> ChatGptUsageWindow? {
+    private func parseWindow(_ value: Any?) -> UsageWindow? {
         guard let object = value as? [String: Any],
               let used = object["usedPercent"] as? NSNumber else { return nil }
-        return ChatGptUsageWindow(
+        return UsageWindow(
             usedPercent: used.intValue,
             durationMinutes: (object["windowDurationMins"] as? NSNumber)?.intValue,
             resetsAt: (object["resetsAt"] as? NSNumber)?.doubleValue
         )
-    }
-
-    private func send(_ object: [String: Any], to handle: FileHandle) throws {
-        var line = try JSONSerialization.data(withJSONObject: object)
-        line.append(0x0A)
-        let fd = handle.fileDescriptor
-        if fcntl(fd, F_SETNOSIGPIPE, 1) == -1 {
-            throw ChatGptMonitorError.invalidResponse("fcntl F_SETNOSIGPIPE failed")
-        }
-        try line.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuffer.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written < 0 && errno == EINTR {
-                    continue
-                } else {
-                    throw ChatGptMonitorError.invalidResponse("write failed: \(String(cString: strerror(errno)))")
-                }
-            }
-        }
-    }
-
-    private func resolveCodexPath() throws -> String {
-        let fm = FileManager.default
-        let known = [
-            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-            "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-            NSHomeDirectory() + "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-            NSHomeDirectory() + "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            NSHomeDirectory() + "/.codex/packages/standalone/current/codex",
-            NSHomeDirectory() + "/.codex/packages/standalone/current/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            NSHomeDirectory() + "/.local/bin/codex",
-        ]
-        for path in known where fm.isExecutableFile(atPath: path) { return path }
-
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        shell.arguments = ["-ilc", "command -v codex 2>/dev/null || true"]
-        let output = Pipe()
-        shell.standardOutput = output
-        shell.standardError = FileHandle.nullDevice
-        do {
-            try shell.run()
-        } catch {
-            throw ChatGptMonitorError.codexNotFound
-        }
-        let shellTimeout = DispatchWorkItem {
-            if shell.isRunning { shell.terminate() }
-        }
-        let shellHardTimeout = DispatchWorkItem {
-            if shell.isRunning { kill(shell.processIdentifier, SIGKILL) }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: shellTimeout)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6, execute: shellHardTimeout)
-        shell.waitUntilExit()
-        shellTimeout.cancel()
-        shellHardTimeout.cancel()
-
-        let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        for raw in text.split(separator: "\n").reversed() {
-            let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if candidate.hasPrefix("/"), fm.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        throw ChatGptMonitorError.codexNotFound
     }
 }
 
@@ -321,119 +329,106 @@ func fetchChatGptUsage() -> ChatGptFetchResult {
     }
 }
 
-func loadApiKey() -> String? {
-    guard let text = try? String(contentsOfFile: CREDENTIALS_PATH, encoding: .utf8) else { return nil }
-    for line in text.components(separatedBy: "\n") {
-        if line.hasPrefix("windsurf_api_key") {
-            return line
-                .components(separatedBy: "=")
-                .dropFirst()
-                .joined(separator: "=")
-                .replacingOccurrences(of: "\"", with: "")
-                .trimmingCharacters(in: .whitespaces)
-        }
+// MARK: - Claude
+
+func parseClaudeUsage(_ response: [String: Any]) -> ClaudeFetchResult {
+    guard response["rate_limits_available"] as? Bool == true,
+          let limits = response["rate_limits"] as? [String: Any]
+    else { return .error("Claude の利用枠を取得できません (claude auth login)") }
+
+    let plain = ISO8601DateFormatter()
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+    let keys = [("five_hour", "5h", 300), ("seven_day", "1w", 10080),
+                ("seven_day_opus", "1w Opus", 10080), ("seven_day_sonnet", "1w Sonnet", 10080)]
+    let windows: [(name: String, window: UsageWindow)] = keys.compactMap { key, name, minutes in
+        guard let object = limits[key] as? [String: Any],
+              let used = object["utilization"] as? NSNumber else { return nil }
+        let reset = (object["resets_at"] as? String).flatMap { plain.date(from: $0) ?? fractional.date(from: $0) }
+        return (name, UsageWindow(
+            usedPercent: Int(used.doubleValue.rounded()),
+            durationMinutes: minutes,
+            resetsAt: reset?.timeIntervalSince1970
+        ))
     }
-    return nil
+    if windows.isEmpty { return .error("Claude usage window がありません") }
+    return .ok(ClaudeUsageInfo(windows: windows, planType: response["subscription_type"] as? String, fetchedAt: Date()))
 }
 
-// MARK: - Fetch
+func fetchClaudeUsage() -> ClaudeFetchResult {
+    let home = NSHomeDirectory()
+    guard let claude = resolveExecutable("claude", [
+        home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+    ]) else { return .error("Claude Code CLI が見つかりません") }
 
-func fetchUsage(apiKey: String) -> FetchResult {
-    var req = URLRequest(url: URL(string: STATUS_URL)!)
-    req.httpMethod = "POST"
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.timeoutInterval = 15
-    let body: [String: Any] = ["metadata": [
-        "api_key": apiKey,
-        "ide_name": "devin-cli",
-        "ide_version": "1.0.0",
-        "extension_name": "devin-cli",
-        "extension_version": "1.0.0",
-    ]]
-    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-
-    let sem = DispatchSemaphore(value: 0)
-    var out: FetchResult = .error("no response")
-    URLSession.shared.dataTask(with: req) { data, resp, err in
-        defer { sem.signal() }
-        if let err = err { out = .error(err.localizedDescription); return }
-        guard let data = data,
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let us = json["userStatus"] as? [String: Any]
-        else { out = .error("request failed"); return }
-
-        var info = UsageInfo()
-        if let ps = us["planStatus"] as? [String: Any] {
-            info.dailyRemaining = ps["dailyQuotaRemainingPercent"] as? Int
-            info.weeklyRemaining = ps["weeklyQuotaRemainingPercent"] as? Int
-            info.overageMicros = ps["overageBalanceMicros"] as? String
-            if let t = (ps["dailyQuotaResetAtUnix"] as? String).flatMap(Int64.init) {
-                info.dailyReset = Date(timeIntervalSince1970: TimeInterval(t))
+    // Ignore proxy/API-key overrides so the subscription login is the one reported.
+    var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ANTHROPIC_") }
+    environment["USER"] = NSUserName() // claude needs it to find its keychain login
+    let arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                     "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
+    do {
+        return try withJSONProcess(claude, arguments, environment: environment) { stdin, reader in
+            try send(["type": "control_request", "request_id": "1", "request": ["subtype": "get_usage"]], to: stdin)
+            while let object = try reader.nextObject() {
+                guard object["type"] as? String == "control_response",
+                      let response = object["response"] as? [String: Any] else { continue }
+                guard let usage = response["response"] as? [String: Any] else {
+                    return .error("Claude エラー: \(response["error"] as? String ?? "不明")")
+                }
+                return parseClaudeUsage(usage)
             }
-            if let t = (ps["weeklyQuotaResetAtUnix"] as? String).flatMap(Int64.init) {
-                info.weeklyReset = Date(timeIntervalSince1970: TimeInterval(t))
-            }
-            if let s = ps["planEnd"] as? String {
-                info.planEnd = ISO8601DateFormatter().date(from: s)
-            }
-            if let pi = ps["planInfo"] as? [String: Any] {
-                info.planName = pi["planName"] as? String ?? ""
-            }
+            return .error("claude が応答前に終了しました")
         }
-        out = .ok(info)
-    }.resume()
-    sem.wait()
-    return out
+    } catch {
+        return .error(error.localizedDescription)
+    }
 }
 
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private var lastInfo: UsageInfo?
-    private var lastFetched: Date?
-    private var lastError: String?
+    private var claudeInfo: ClaudeUsageInfo?
+    private var claudeError: String?
     private var chatInfo: ChatGptUsageInfo?
     private var chatError: String?
-    private var isDevinRefreshing = false
+    private var isClaudeRefreshing = false
     private var isChatGptRefreshing = false
 
     func applicationDidFinishLaunching(_: Notification) {
         statusItem.button?.image = NSImage(
             systemSymbolName: "bolt.fill",
-            accessibilityDescription: "Devin and ChatGPT usage"
+            accessibilityDescription: "Claude and ChatGPT usage"
         )
         statusItem.button?.imagePosition = .imageLeft
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
         refresh()
+        Timer.scheduledTimer(withTimeInterval: CLAUDE_REFRESH_SECONDS, repeats: true) { [weak self] _ in
+            self?.refreshClaude()
+        }
         Timer.scheduledTimer(withTimeInterval: REFRESH_SECONDS, repeats: true) { [weak self] _ in
-            self?.refresh()
+            self?.refreshChatGpt()
         }
     }
 
     // MARK: Refresh
 
     func refresh() {
-        refreshDevin()
+        refreshClaude()
         refreshChatGpt()
     }
 
-    private func refreshDevin() {
-        guard !isDevinRefreshing else { return }
-        isDevinRefreshing = true
+    private func refreshClaude() {
+        guard !isClaudeRefreshing else { return }
+        isClaudeRefreshing = true
         DispatchQueue.global().async {
-            let result: FetchResult
-            if let key = loadApiKey() {
-                result = fetchUsage(apiKey: key)
-            } else {
-                result = .noCredentials
-            }
+            let result = fetchClaudeUsage()
             DispatchQueue.main.async {
-                self.isDevinRefreshing = false
-                self.applyDevin(result: result)
+                self.isClaudeRefreshing = false
+                self.applyClaude(result: result)
             }
         }
     }
@@ -450,17 +445,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func applyDevin(result: FetchResult) {
+    private func applyClaude(result: ClaudeFetchResult) {
         switch result {
         case let .ok(info):
-            lastInfo = info
-            lastFetched = Date()
-            lastError = nil
-        case .noCredentials:
-            lastInfo = nil
-            lastError = "credentials.toml が見つかりません"
+            claudeInfo = info
+            claudeError = nil
         case let .error(msg):
-            lastError = msg
+            claudeError = msg
         }
         updateTitle()
     }
@@ -479,16 +470,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateTitle() {
         guard let button = statusItem.button else { return }
         var parts: [String] = []
-        if let d = lastInfo?.dailyRemaining, let w = lastInfo?.weeklyRemaining {
-            parts.append("D:\(d)% W:\(w)%")
+        for (name, window) in claudeInfo?.windows ?? [] where !name.contains(" ") {
+            parts.append("Cl\(name):\(window.remainingPercent)%")
         }
         if let chat = chatInfo {
             for window in [chat.primary, chat.secondary].compactMap({ $0 }) {
-                parts.append("C\(window.label):\(window.remainingPercent)%")
+                parts.append("Cx\(window.label):\(window.remainingPercent)%")
             }
         }
         if parts.isEmpty {
-            button.title = lastError == nil && chatError == nil ? " --" : " !"
+            button.title = claudeError == nil && chatError == nil ? " --" : " !"
         } else {
             button.title = " " + parts.joined(separator: " ")
         }
@@ -513,35 +504,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = statusItem.menu!
         menu.removeAllItems()
 
-        if let info = lastInfo {
-            if !info.planName.isEmpty { menu.addItem(detail("Plan: \(info.planName)")) }
-            if let d = info.dailyRemaining {
-                var s = "Daily quota 残り \(d)%"
-                if let r = info.dailyReset {
-                    s += " (リセット \(Self.timeFmt.string(from: r)))"
+        menu.addItem(detail("Claude"))
+        if let info = claudeInfo {
+            if let plan = info.planType, !plan.isEmpty {
+                menu.addItem(detail("Plan: \(plan)"))
+            }
+            for (name, window) in info.windows {
+                var s = "\(name) quota 残り \(window.remainingPercent)%"
+                if let reset = window.resetDate {
+                    s += " (リセット \(Self.timeFmt.string(from: reset)))"
                 }
                 menu.addItem(detail(s))
             }
-            if let w = info.weeklyRemaining {
-                var s = "Weekly quota 残り \(w)%"
-                if let r = info.weeklyReset {
-                    s += " (リセット \(Self.timeFmt.string(from: r)))"
-                }
-                menu.addItem(detail(s))
-            }
-            if let m = info.overageMicros, let micros = Double(m), micros != 0 {
-                menu.addItem(detail(String(format: "Overage balance: $%.2f", micros / 1_000_000)))
-            }
-            if let end = info.planEnd {
-                menu.addItem(detail("Plan 終了: \(Self.timeFmt.string(from: end))"))
-            }
-            if let f = lastFetched {
-                menu.addItem(detail("更新: \(Self.timeFmt.string(from: f))"))
-            }
+            menu.addItem(detail("更新: \(Self.timeFmt.string(from: info.fetchedAt))"))
         } else {
-            menu.addItem(detail(lastError ?? "データなし"))
+            menu.addItem(detail(claudeError ?? "データなし"))
         }
-        if let e = lastError, lastInfo != nil {
+        if let e = claudeError, claudeInfo != nil {
             menu.addItem(detail("最後の取得でエラー: \(e)"))
         }
 
@@ -574,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let refresh = NSMenuItem(title: "今すぐ更新", action: #selector(refreshNow), keyEquivalent: "r")
         refresh.target = self
         menu.addItem(refresh)
-        let usagePage = NSMenuItem(title: "Devin Usage ページを開く", action: #selector(openUsage), keyEquivalent: "u")
+        let usagePage = NSMenuItem(title: "Claude Usage ページを開く", action: #selector(openUsage), keyEquivalent: "u")
         usagePage.target = self
         menu.addItem(usagePage)
         let chatUsagePage = NSMenuItem(title: "ChatGPT Usage ページを開く", action: #selector(openChatGptUsage), keyEquivalent: "c")
@@ -585,8 +564,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func refreshNow() { refresh() }
-    @objc private func openUsage() { NSWorkspace.shared.open(USAGE_PAGE_URL) }
+    @objc private func openUsage() { NSWorkspace.shared.open(CLAUDE_USAGE_PAGE_URL) }
     @objc private func openChatGptUsage() { NSWorkspace.shared.open(CHATGPT_USAGE_PAGE_URL) }
+}
+
+if CommandLine.arguments.contains("--self-check") {
+    let sample: [String: Any] = ["rate_limits_available": true, "rate_limits": [
+        "five_hour": ["utilization": 9, "resets_at": "2026-01-01T00:00:00.5+00:00"],
+        "seven_day": ["utilization": 120, "resets_at": "2026-01-01T00:00:00+00:00"],
+        "seven_day_opus": NSNull(),
+    ]]
+    guard case let .ok(info) = parseClaudeUsage(sample) else { fatalError("parse failed") }
+    precondition(info.windows.map(\.name) == ["5h", "1w"])
+    precondition(info.windows.map(\.window.remainingPercent) == [91, 0])
+    precondition(info.windows.allSatisfy { $0.window.resetDate != nil })
+    guard case .error = parseClaudeUsage(["rate_limits_available": false]) else { fatalError("expected error") }
+    print("self-check OK")
+    exit(0)
 }
 
 let app = NSApplication.shared

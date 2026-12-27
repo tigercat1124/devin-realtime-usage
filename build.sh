@@ -1,7 +1,8 @@
 #!/bin/sh
-# Build DevinUsageBar.app
+# version: 2.0.0
+# Build ClaudeUsageBar.app
 set -e
 cd "$(dirname "$0")"
-mkdir -p DevinUsageBar.app/Contents/MacOS
-swiftc -O -o DevinUsageBar.app/Contents/MacOS/DevinUsageBar main.swift
-echo "Built DevinUsageBar.app — run with: open DevinUsageBar.app"
+mkdir -p ClaudeUsageBar.app/Contents/MacOS
+swiftc -O -o ClaudeUsageBar.app/Contents/MacOS/ClaudeUsageBar main.swift
+echo "Built ClaudeUsageBar.app — run with: open ClaudeUsageBar.app"

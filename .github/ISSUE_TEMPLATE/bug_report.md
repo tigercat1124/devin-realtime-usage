@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a problem with DevinUsageBar
+about: Report a problem with ClaudeUsageBar
 title: "[Bug] "
 labels: bug
 assignees: ""
@@ -24,8 +24,8 @@ assignees: ""
 
 - macOS version: <!-- e.g. macOS 14.5 -->
 - Swift version: <!-- `swiftc --version` -->
-- `devin auth status` works: <!-- yes/no -->
+- `claude auth status` works: <!-- yes/no -->
 
 ## Screenshots / logs
 
-<!-- If applicable. Do NOT paste contents of credentials.toml or any API key. -->
+<!-- If applicable. Do NOT paste contents of credential files or any API key. -->

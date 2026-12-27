@@ -1,4 +1,6 @@
-# Contributing to DevinUsageBar
+# Contributing to ClaudeUsageBar
+
+<!-- version: 2.0.0 -->
 
 Thank you for your interest in contributing!
 
@@ -10,7 +12,7 @@ Thank you for your interest in contributing!
 - Search existing issues first to avoid duplicates.
 - For bugs, include your macOS version, Swift version (`swiftc --version`),
   and the output shown in the menu (or any error text).
-- **Never** paste the contents of `credentials.toml` or your API key into an
+- **Never** paste the contents of credential files or your API key into an
   issue. See [SECURITY.md](SECURITY.md) for how to report vulnerabilities.
 
 ## Making changes
@@ -21,7 +23,7 @@ Thank you for your interest in contributing!
 
    ```sh
    ./build.sh
-   open DevinUsageBar.app
+   open ClaudeUsageBar.app
    ```
 
 3. Keep changes focused — this project is intentionally a single-file app.
