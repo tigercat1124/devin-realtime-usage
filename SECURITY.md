@@ -1,5 +1,7 @@
 # Security Policy
 
+<!-- version: 2.0.0 -->
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
@@ -24,10 +26,9 @@ response before public disclosure.
 
 ## Scope notes
 
-- This app reads `windsurf_api_key` from
-  `~/.local/share/devin/credentials.toml` at runtime and sends it only to the
-  `server.codeium.com` API endpoint used by the `devin` CLI.
-- **Never** commit `credentials.toml`, API keys, or tokens to this repository.
+- This app never reads credentials. It launches the official `claude` and
+  `codex` CLIs, which handle authentication themselves.
+- **Never** commit credentials, API keys, or tokens to this repository.
 - If you discover a leaked credential in the repository history, report it
   privately — do not assume history rewriting has already happened.
 
